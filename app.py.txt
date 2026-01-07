@@ -1,0 +1,151 @@
+import streamlit as st
+import pandas as pd
+import sqlite3
+import time
+from datetime import datetime
+from fpdf import FPDF
+import base64
+
+# --- CONFIGURAÇÃO INICIAL ---
+st.set_page_config(page_title="Personal Pro SaaS", layout="wide")
+
+# Conexão com Banco de Dados
+conn = sqlite3.connect('sistema_treino_v4.db', check_same_thread=False)
+c = conn.cursor()
+
+# Criação das Tabelas
+c.execute('CREATE TABLE IF NOT EXISTS usuarios (user TEXT PRIMARY KEY, password TEXT, tipo TEXT)')
+c.execute('CREATE TABLE IF NOT EXISTS exercicios (id INTEGER PRIMARY KEY, nome TEXT, grupo TEXT, video TEXT)')
+c.execute('CREATE TABLE IF NOT EXISTS treinos (id INTEGER PRIMARY KEY, aluno TEXT, exercicio TEXT, series INT, reps TEXT, carga REAL, data TEXT)')
+conn.commit()
+
+# --- FUNÇÕES DE SEGURANÇA E PDF ---
+def criar_pdf(aluno, df_treino):
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Arial", 'B', 16)
+    pdf.cell(200, 10, f"Ficha de Treino: {aluno}", ln=True, align='C')
+    pdf.set_font("Arial", size=12)
+    pdf.ln(10)
+    
+    # Cabeçalho da Tabela
+    pdf.cell(60, 10, "Exercicio", 1)
+    pdf.cell(30, 10, "Series", 1)
+    pdf.cell(30, 10, "Reps", 1)
+    pdf.cell(30, 10, "Carga", 1)
+    pdf.ln()
+    
+    for index, row in df_treino.iterrows():
+        pdf.cell(60, 10, str(row['exercicio']), 1)
+        pdf.cell(30, 10, str(row['series']), 1)
+        pdf.cell(30, 10, str(row['reps']), 1)
+        pdf.cell(30, 10, f"{row['carga']}kg", 1)
+        pdf.ln()
+    
+    return pdf.output(dest="S").encode("latin-1")
+
+# --- SISTEMA DE LOGIN ---
+if 'logado' not in st.session_state:
+    st.session_state['logado'] = False
+
+if not st.session_state['logado']:
+    st.title("🔐 Acesso ao Sistema")
+    aba1, aba2 = st.tabs(["Login", "Cadastrar-se"])
+    
+    with aba1:
+        u = st.text_input("Usuário")
+        p = st.text_input("Senha", type="password")
+        if st.button("Entrar"):
+            user = c.execute("SELECT * FROM usuarios WHERE user=? AND password=?", (u, p)).fetchone()
+            if user:
+                st.session_state['logado'] = True
+                st.session_state['usuario'] = u
+                st.session_state['tipo'] = user[2]
+                st.rerun()
+            else:
+                st.error("Usuário ou senha inválidos.")
+                
+    with aba2:
+        new_u = st.text_input("Novo Usuário")
+        new_p = st.text_input("Nova Senha", type="password")
+        tipo = st.selectbox("Eu sou:", ["Aluno", "Personal"])
+        if st.button("Criar Conta"):
+            try:
+                c.execute("INSERT INTO usuarios VALUES (?, ?, ?)", (new_u, new_p, tipo))
+                conn.commit()
+                st.success("Conta criada! Vá para a aba Login.")
+            except:
+                st.error("Usuário já existe.")
+    st.stop()
+
+# --- APP PRINCIPAL (APÓS LOGIN) ---
+st.sidebar.title(f"Bem-vindo, {st.session_state['usuario']}")
+if st.sidebar.button("Sair"):
+    st.session_state['logado'] = False
+    st.rerun()
+
+menu = st.sidebar.selectbox("Navegação", ["Meu Treino & Progresso", "Prescrever (Admin)", "Biblioteca (Admin)"])
+
+# --- VISÃO DO ALUNO ---
+if menu == "Meu Treino & Progresso":
+    st.header(f"💪 Painel de Treino - {st.session_state['usuario']}")
+    
+    # Busca histórico do aluno logado
+    query = f"SELECT * FROM treinos WHERE aluno = '{st.session_state['usuario']}'"
+    df_hist = pd.read_sql_query(query, conn)
+    
+    if not df_hist.empty:
+        col1, col2 = st.columns([2, 1])
+        with col1:
+            st.subheader("Gráfico de Evolução")
+            ex_escolhido = st.selectbox("Selecione o exercício:", df_hist['exercicio'].unique())
+            df_plot = df_hist[df_hist['exercicio'] == ex_escolhido]
+            st.line_chart(df_plot, x='data', y='carga')
+        
+        with col2:
+            st.subheader("Exportar Relatório")
+            pdf_bytes = criar_pdf(st.session_state['usuario'], df_hist.tail(10))
+            st.download_button(label="📥 Baixar Treino em PDF", data=pdf_bytes, file_name="meu_treino.pdf", mime="application/pdf")
+    else:
+        st.info("Você ainda não tem treinos registrados. Peça ao seu Personal!")
+
+# --- VISÃO DO PERSONAL (ADMIN) ---
+elif menu == "Prescrever (Admin)":
+    if st.session_state['tipo'] != "Personal":
+        st.error("Acesso restrito a Personal Trainers.")
+    else:
+        st.header("📝 Prescrever Novo Treino")
+        alunos = [u[0] for u in c.execute("SELECT user FROM usuarios WHERE tipo='Aluno'").fetchall()]
+        aluno_sel = st.selectbox("Selecionar Aluno", alunos)
+        
+        exs = [e[1] for e in c.execute("SELECT * FROM exercicios").fetchall()]
+        ex_sel = st.selectbox("Exercício", exs)
+        
+        c1, c2, c3 = st.columns(3)
+        s = c1.number_input("Séries", 1, 10)
+        r = c2.text_input("Reps", "12")
+        cg = c3.number_input("Carga (kg)", 0.0)
+        
+        if st.button("Registrar Treino para Aluno"):
+            data_atual = datetime.now().strftime("%d/%m/%Y")
+            c.execute("INSERT INTO treinos (aluno, exercicio, series, reps, carga, data) VALUES (?, ?, ?, ?, ?, ?)",
+                      (aluno_sel, ex_sel, s, r, cg, data_atual))
+            conn.commit()
+            st.success("Treino enviado com sucesso!")
+
+elif menu == "Biblioteca (Admin)":
+    if st.session_state['tipo'] != "Personal":
+        st.error("Acesso restrito.")
+    else:
+        st.header("📚 Gerenciar Exercícios")
+        with st.expander("Cadastrar Novo"):
+            n = st.text_input("Nome")
+            g = st.selectbox("Grupo", ["Peito", "Costas", "Pernas", "Braços"])
+            v = st.text_input("Link Vídeo")
+            if st.button("Salvar"):
+                c.execute("INSERT INTO exercicios (nome, grupo, video) VALUES (?, ?, ?)", (n, g, v))
+                conn.commit()
+                st.rerun()
+        
+        df_ex = pd.read_sql_query("SELECT * FROM exercicios", conn)
+        st.dataframe(df_ex, use_container_width=True)
